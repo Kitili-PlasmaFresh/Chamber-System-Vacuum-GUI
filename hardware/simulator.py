@@ -31,7 +31,7 @@ class SimulatedBoard:
         self.s = dict(COOLANT=0, PUMP=0, BRIDGE=0, VALVE=0.0, FREQ=0, AFREQ=0.0)
         self.stream_ms = 200
         self.flow = 0.0             # inlet flow, slm (SFM4300)
-        self.tc = [self.ROOM_C] * 3  # chamber temperatures, deg C (MAX31855 x3)
+        self.tc = [self.ROOM_C] * 3  # chamber temperatures, deg C (MCP96L01 x3)
         self._connected = True
         self._stop.clear()
         threading.Thread(target=self._run, daemon=True).start()
@@ -89,7 +89,9 @@ class SimulatedBoard:
                 f"FLOWOK=1 FLOW={self.flow + random.uniform(-0.02, 0.02):.3f} FTEMP=22.80 "
                 f"HUMOK=1 HUM={45.0 + random.uniform(-0.3, 0.3):.2f} "
                 f"HTEMP={22.5 + random.uniform(-0.05, 0.05):.2f}"
-                + "".join(f" TC{i + 1}OK=1 TC{i + 1}={t + random.uniform(-0.25, 0.25):.2f}"
+                # MCP96L01 hot-junction register steps are 0.0625 C
+                + "".join(f" TC{i + 1}OK=1 TC{i + 1}="
+                          f"{round((t + random.uniform(-0.25, 0.25)) * 16) / 16:.4f}"
                           for i, t in enumerate(self.tc)))
 
     def _run(self):

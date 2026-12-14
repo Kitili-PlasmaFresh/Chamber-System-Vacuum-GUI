@@ -23,11 +23,14 @@ def qapp():
 def isolated(monkeypatch, tmp_path):
     """Point both versions at a temp settings file and record message boxes instead of showing them."""
     import gui.persistence
-    import monroe_gui_original
     from PyQt6.QtWidgets import QMessageBox
 
     settings = tmp_path / "monroe_settings.json"
-    monkeypatch.setattr(monroe_gui_original, "SETTINGS_FILE", str(settings))
+    try:
+        import monroe_gui_original   # only present when comparing against the pre-refactor script
+        monkeypatch.setattr(monroe_gui_original, "SETTINGS_FILE", str(settings))
+    except ImportError:
+        pass
     monkeypatch.setattr(gui.persistence, "SETTINGS_FILE", str(settings))
     boxes = []
 

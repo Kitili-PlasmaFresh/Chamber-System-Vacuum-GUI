@@ -8,7 +8,8 @@ from PyQt6.QtWidgets import (
 
 from core.config import (
     CHART_SECONDS, FREQ_MAX, RECIPE_FIELDS, SENSOR_BAUDS, SENSOR_DEFAULTS, SENSOR_EOLS,
-    SENSOR_UNITS, STATES, VALVE_IDEAL_MAX)
+    DEFAULT_LOG_DIR, SENSOR_UNITS, STATES, VALVE_IDEAL_MAX)
+from core.run_log import TEST_IDS
 from gui.chart import PressureChart
 from gui.sensors_tab import InputSensorsTab, ChamberTempsTab
 
@@ -88,8 +89,12 @@ class LayoutMixin:
         for w in (self.start_btn, self.abort_btn, self.reset_btn):
             bl.addWidget(w)
         rl.addLayout(bl)
-        self.csv_chk = QCheckBox("Record data to CSV during runs")
+        self.csv_chk = QCheckBox("Record data to CSV during runs (see Data logging tab)")
         rl.addWidget(self.csv_chk)
+        self.run_log_lbl = QLabel("Not logging")
+        self.run_log_lbl.setWordWrap(True)
+        self.run_log_lbl.setStyleSheet("color: gray;")
+        rl.addWidget(self.run_log_lbl)
         rl.addStretch(1)
         lg.addWidget(run, 0, 0)
 
@@ -193,6 +198,10 @@ class LayoutMixin:
         self.chamber_tab = ChamberTempsTab()
         tabs.addTab(self.chamber_tab, "Chamber Temperature Sensors")
 
+        logging_tab = QWidget()
+        self._build_logging(logging_tab)
+        tabs.addTab(logging_tab, "Data logging")
+
         logw = QWidget()
         lv = QVBoxLayout(logw)
         self.log = QPlainTextEdit()
@@ -265,9 +274,58 @@ class LayoutMixin:
         self.man_freq_btn = QPushButton("Set")
         self.man_freq_btn.clicked.connect(lambda: self.send(f"FREQ {self.man_freq.value()}"))
         g.addWidget(self.man_freq_btn, 7, 2)
-        g.setRowStretch(8, 1)
+        self.man_log_btn = QPushButton("●  Start logging")
+        self.man_log_btn.setToolTip("Record manual operation to a run file (Data logging tab sets the details)")
+        self.man_log_btn.clicked.connect(self.toggle_manual_log)
+        g.addWidget(self.man_log_btn, 8, 0, 1, 3)
+        g.setRowStretch(9, 1)
         g.setColumnStretch(0, 1)
 
         self.manual_widgets = [self.pump_btn, self.coolant_btn, self.bridge_btn, self.man_valve,
                                self.man_valve_btn, self.man_valve_slider, self.man_override,
                                self.man_freq, self.man_freq_btn]
+
+    def _build_logging(self, w):
+        f = QFormLayout(w)
+        note = QLabel("Run data is saved as CSV in the Munroe Chamber test-plan format: a header with "
+                      "run ID, test ID, condition set, operator, recipe and channel map (P1, F1, TIN, "
+                      "HIN, T1-T3, V1, C1, S1, VP), then one row per pressure reading with an event "
+                      "column. Tick 'Record data to CSV during runs' for automated runs, or use "
+                      "Start logging to record manual operation.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        f.addRow(note)
+        self.log_test = QComboBox()
+        self.log_test.addItems(TEST_IDS)
+        f.addRow("Test ID", self.log_test)
+        self.log_cond = QLineEdit()
+        self.log_cond.setPlaceholderText("e.g. vent 20%, plasma off")
+        f.addRow("Condition set", self.log_cond)
+        self.log_operator = QLineEdit()
+        f.addRow("Operator", self.log_operator)
+        row = QHBoxLayout()
+        self.log_dir_edit = QLineEdit()
+        self.log_dir_edit.setPlaceholderText(DEFAULT_LOG_DIR)
+        row.addWidget(self.log_dir_edit, 1)
+        self.log_dir_btn = QPushButton("Browse…")
+        self.log_dir_btn.clicked.connect(self.browse_log_dir)
+        row.addWidget(self.log_dir_btn)
+        f.addRow("Folder", row)
+        self.log_btn = QPushButton("●  Start logging")
+        self.log_btn.setStyleSheet("font-weight: bold; padding: 6px;")
+        self.log_btn.clicked.connect(self.toggle_manual_log)
+        f.addRow(self.log_btn)
+        nrow = QHBoxLayout()
+        self.note_edit = QLineEdit()
+        self.note_edit.setPlaceholderText("Observation, e.g. no tube movement at 0.4 bar")
+        self.note_edit.returnPressed.connect(self.add_log_note)
+        nrow.addWidget(self.note_edit, 1)
+        self.note_btn = QPushButton("Add note")
+        self.note_btn.clicked.connect(self.add_log_note)
+        nrow.addWidget(self.note_btn)
+        f.addRow("Note", nrow)
+        self.log_status = QLabel("Not logging")
+        self.log_status.setWordWrap(True)
+        self.log_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.log_status.setStyleSheet("color: gray;")
+        f.addRow(self.log_status)

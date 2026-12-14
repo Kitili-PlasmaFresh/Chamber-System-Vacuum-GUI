@@ -1,4 +1,3 @@
-#include <SPI.h>
 #include <Wire.h>
 
 // ==================================================
@@ -35,15 +34,22 @@
 // HUM (%RH) and HTEMP (deg C) come from the Sensylink CHT832X humidity
 // sensor; they are only sent when HUMOK=1 and update once per second.
 //
-// I2C bus (Uno R3 SDA/SCL header pins, same lines as A4/A5):
+// TCINFO                     -> Print each thermocouple converter's address,
+//                               ID, configuration and conversions per second
+//
+// I2C bus (Uno R3 SDA/SCL header pins, same lines as A4/A5), 100 kHz:
 //   GP8302 DAC        0x58
 //   SFM4300-50-P      0x2A
 //   CHT832X           0x44 (0x45/0x46/0x47 for B/C/D address variants)
+//   MCP96L01 x 3      0x60 / 0x61 / 0x62 (Chamber Temp Sensors 1-3, set by ADDR pin)
 //
-// Chamber Temp Sensors 1-3: MAX31855 thermocouple converters on hardware SPI
-//   MISO D12, SCK D13, chip selects D3 / D4 / D5. TCn (deg C) is sent when
-//   TCnOK=1; otherwise TCnF is a fault bitfield:
-//   1 = open circuit, 2 = short to GND, 4 = short to VCC, 8 = no response
+// Chamber Temp Sensors 1-3: Microchip MCP96L01 thermocouple EMF-to-temperature
+//   converters, K-type, 16-bit ADC (one conversion every 80 ms, ~12.5 per s).
+//   A reading is taken only when the converter flags a new conversion, so each
+//   value sent is fresh. TCn (deg C, 0.0625 C steps) is sent when TCnOK=1;
+//   otherwise TCnF is a fault bitfield:
+//   1 = open circuit / input range, 2 = short circuit, 8 = no response
+//   (not on the bus or not configured), 16 = no new conversion for 1 s
 //
 // Chamber pressure is NOT read here: the Omega PXM409-USBH transmitter
 // plugs into the PC by USB and the GUI reads it directly.
@@ -93,15 +99,52 @@ const unsigned long HUM_CONVERT_MS = 20;    // wait after one-shot trigger
 const unsigned long HUM_RETRY_MS = 2000;
 
 // ==================================================
-// MAX31855 CHAMBER TEMPERATURE SENSORS
+// MCP96L01 CHAMBER TEMPERATURE SENSORS (I2C)
 // ==================================================
 
+// 7-bit address 0b1100 A2 A1 A0 = 0x60-0x67, set by the ADDR pin
+// (GND = 0x60, VDD = 0x67, resistor divider for the others; see datasheet).
+// Change these to match how each board's ADDR pin is strapped.
 const uint8_t TC_COUNT = 3;
-const uint8_t TC_CS_PINS[TC_COUNT] = {3, 4, 5};  // Chamber Temp Sensor 1, 2, 3
-const unsigned long TC_PERIOD_MS = 250;           // conversion takes <= 100 ms
-const SPISettings TC_SPI(4000000, MSBFIRST, SPI_MODE0);  // MAX31855: <= 5 MHz
+const uint8_t TC_ADDR[TC_COUNT] = {0x60, 0x61, 0x62};  // Chamber Temp Sensor 1, 2, 3
 
+// Register pointers (MCP960X/L0X/RL0X datasheet DS20005426)
+const uint8_t MCP_REG_HOT = 0x00;       // TH, hot-junction temperature
+const uint8_t MCP_REG_STATUS = 0x04;
+const uint8_t MCP_REG_SENSOR_CFG = 0x05;
+const uint8_t MCP_REG_DEVICE_CFG = 0x06;
+const uint8_t MCP_REG_ID = 0x20;        // device ID, revision
+const uint8_t MCP_ID_MCP9601 = 0x41;    // MCP9601 / MCP96L01 / MCP96RL01 (open + short detect)
+const uint8_t MCP_ID_MCP9600 = 0x40;    // MCP9600 family: no short-circuit detection
+
+// STATUS bits
+const uint8_t MCP_ST_TH_UPDATE = 0x40;  // new TH conversion ready (write 0 to clear)
+const uint8_t MCP_ST_SHORT = 0x20;      // short circuit (MCP9601/L01/RL01 only)
+const uint8_t MCP_ST_OPEN = 0x10;       // open circuit / input range exceeded
+
+// Thermocouple sensor configuration: type in bits 6-4, filter in bits 2-0
+const uint8_t MCP_TYPE_K = 0x00;
+const uint8_t TC_FILTER = 0;            // 0 = off, 1 = minimum ... 7 = maximum
+// Device configuration:
+//   bit 7    cold-junction resolution 0 = 0.0625 C (250 ms)
+//   bits 6-5 ADC resolution 00 = 18-bit (320 ms), 01 = 16-bit (80 ms),
+//            10 = 14-bit (20 ms), 11 = 12-bit (5 ms)
+//   bits 1-0 mode 00 = normal (continuous conversion)
+// 16-bit gives a new hot-junction value every 80 ms (~12.5 per s), faster than
+// the 200 ms DATA stream and GUI log, at ~0.2 C resolution for K-type, well
+// inside the MCP96L01's +/-4 C accuracy. 18-bit (320 ms) would be slower than
+// the log rate and repeat values in the log.
+const uint8_t TC_DEVICE_CFG = 0x20;     // CJ 0.0625 C, 16-bit ADC, normal mode
+const unsigned long TC_CONVERSION_MS = 80;
+
+const unsigned long TC_POLL_MS = 40;    // check for new conversions at 2x the rate
+const unsigned long TC_STALE_MS = 1000; // fault if no new conversion this long
+const unsigned long TC_RETRY_MS = 2000; // retry init if a converter is missing
+
+const uint8_t TC_FAULT_OPEN = 1;
+const uint8_t TC_FAULT_SHORT = 2;
 const uint8_t TC_FAULT_NO_RESPONSE = 8;
+const uint8_t TC_FAULT_STALE = 16;
 
 // ==================================================
 // PINS
@@ -151,7 +194,14 @@ unsigned long lastHumMs = 0;
 float tcTempC[TC_COUNT] = {0.0, 0.0, 0.0};
 uint8_t tcFault[TC_COUNT] = {TC_FAULT_NO_RESPONSE, TC_FAULT_NO_RESPONSE,
                              TC_FAULT_NO_RESPONSE};   // 0 = reading valid
+bool tcReady[TC_COUNT] = {false, false, false};       // detected and configured
+uint8_t tcId[TC_COUNT] = {0, 0, 0};
+unsigned long tcLastNewMs[TC_COUNT] = {0, 0, 0};      // time of last fresh conversion
+unsigned int tcCount[TC_COUNT] = {0, 0, 0};           // conversions this second
+unsigned int tcRate[TC_COUNT] = {0, 0, 0};            // conversions in the last second
 unsigned long lastTcMs = 0;
+unsigned long lastTcRateMs = 0;
+unsigned long lastTcInitMs = 0;
 
 // ==================================================
 // TIMER1 GATE PWM (D9, 50% duty)
@@ -464,53 +514,165 @@ void serviceHumidity()
 }
 
 // ==================================================
-// MAX31855 THERMOCOUPLES (SPI)
+// MCP96L01 THERMOCOUPLES (I2C)
 // ==================================================
 
-// 32-bit frame: D31-D18 thermocouple temp (signed, 0.25 C), D16 fault,
-// D15-D4 cold-junction temp, D2 short to VCC, D1 short to GND, D0 open circuit
-uint32_t tcReadFrame(uint8_t csPin)
+bool mcpWrite(uint8_t addr, uint8_t reg, uint8_t value)
 {
-  SPI.beginTransaction(TC_SPI);
-  digitalWrite(csPin, LOW);
-  uint32_t v = 0;
-  for (uint8_t i = 0; i < 4; i++)
-    v = (v << 8) | SPI.transfer(0x00);
-  digitalWrite(csPin, HIGH);
-  SPI.endTransaction();
-  return v;
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
 }
 
-void readThermocouples()
+// Sets the register pointer, then reads `count` bytes. The converter stretches
+// SCL for >= 60 us before each read byte; the AVR TWI hardware waits for it.
+bool mcpRead(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t count)
 {
-  for (uint8_t i = 0; i < TC_COUNT; i++)
-  {
-    uint32_t v = tcReadFrame(TC_CS_PINS[i]);
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom(addr, count) != count) return false;
+  for (uint8_t i = 0; i < count; i++) buf[i] = Wire.read();
+  return true;
+}
 
-    if (v == 0x00000000UL || v == 0xFFFFFFFFUL)
-    {
-      tcFault[i] = TC_FAULT_NO_RESPONSE;    // MISO stuck: chip absent/unpowered
-    }
-    else if (v & 0x00010000UL)
-    {
-      tcFault[i] = (uint8_t)(v & 0x07);     // OC / SCG / SCV bits
-    }
-    else
-    {
-      int16_t raw = (int16_t)((v >> 18) & 0x3FFF);
-      if (raw & 0x2000) raw |= (int16_t)0xC000;   // sign-extend 14 bits
-      tcTempC[i] = raw * 0.25;
-      tcFault[i] = 0;
-    }
+bool tcInit(uint8_t i)
+{
+  tcReady[i] = false;
+  tcFault[i] = TC_FAULT_NO_RESPONSE;
+
+  uint8_t id[2];
+  if (!mcpRead(TC_ADDR[i], MCP_REG_ID, id, 2)) return false;
+  tcId[i] = id[0];
+  if (id[0] != MCP_ID_MCP9601 && id[0] != MCP_ID_MCP9600)
+  {
+    Serial.print(F("ERROR: Unexpected device at thermocouple address 0x"));
+    Serial.print(TC_ADDR[i], HEX);
+    Serial.print(F(", ID 0x"));
+    Serial.println(id[0], HEX);
+    return false;
+  }
+
+  uint8_t cfg = 0;
+  if (!mcpWrite(TC_ADDR[i], MCP_REG_SENSOR_CFG, (uint8_t)((MCP_TYPE_K << 4) | (TC_FILTER & 0x07))) ||
+      !mcpWrite(TC_ADDR[i], MCP_REG_DEVICE_CFG, TC_DEVICE_CFG) ||
+      !mcpWrite(TC_ADDR[i], MCP_REG_STATUS, 0x00) ||
+      !mcpRead(TC_ADDR[i], MCP_REG_DEVICE_CFG, &cfg, 1) || cfg != TC_DEVICE_CFG)
+  {
+    Serial.print(F("ERROR: Could not configure thermocouple converter at 0x"));
+    Serial.println(TC_ADDR[i], HEX);
+    return false;
+  }
+
+  Serial.print(F("Chamber Temp Sensor "));
+  Serial.print(i + 1);
+  Serial.print(id[0] == MCP_ID_MCP9601 ? F(": MCP9601/MCP96L01 at 0x") : F(": MCP9600 family at 0x"));
+  Serial.print(TC_ADDR[i], HEX);
+  Serial.print(F(", K-type, 16-bit, new value every "));
+  Serial.print(TC_CONVERSION_MS);
+  Serial.println(F(" ms."));
+  if (id[0] == MCP_ID_MCP9600)
+    Serial.println(F("WARNING: MCP9600 family has no short-circuit detection."));
+
+  tcReady[i] = true;
+  tcLastNewMs[i] = millis();
+  tcFault[i] = TC_FAULT_STALE;   // until the first conversion arrives
+  return true;
+}
+
+void tcFail(uint8_t i)
+{
+  tcReady[i] = false;
+  tcFault[i] = TC_FAULT_NO_RESPONSE;
+}
+
+// Reads STATUS; when a new conversion is flagged, reads TH and clears the flag.
+void pollThermocouple(uint8_t i)
+{
+  uint8_t st;
+  if (!mcpRead(TC_ADDR[i], MCP_REG_STATUS, &st, 1)) { tcFail(i); return; }
+
+  if (st & (MCP_ST_OPEN | MCP_ST_SHORT))
+  {
+    tcFault[i] = ((st & MCP_ST_OPEN) ? TC_FAULT_OPEN : 0) |
+                 ((st & MCP_ST_SHORT) ? TC_FAULT_SHORT : 0);
+    if (st & MCP_ST_TH_UPDATE) mcpWrite(TC_ADDR[i], MCP_REG_STATUS, 0x00);
+    tcLastNewMs[i] = millis();   // converter is alive; the fault is the wiring
+    return;
+  }
+
+  if (st & MCP_ST_TH_UPDATE)
+  {
+    uint8_t b[2];
+    if (!mcpRead(TC_ADDR[i], MCP_REG_HOT, b, 2)) { tcFail(i); return; }
+    if (!mcpWrite(TC_ADDR[i], MCP_REG_STATUS, 0x00)) { tcFail(i); return; }
+    int16_t raw = (int16_t)(((uint16_t)b[0] << 8) | b[1]);   // two's complement
+    tcTempC[i] = raw * 0.0625;
+    tcFault[i] = 0;
+    tcLastNewMs[i] = millis();
+    tcCount[i]++;
+  }
+  else if (millis() - tcLastNewMs[i] > TC_STALE_MS)
+  {
+    tcFault[i] = TC_FAULT_STALE;
   }
 }
 
 void serviceThermocouples()
 {
-  if (millis() - lastTcMs >= TC_PERIOD_MS)
+  unsigned long now = millis();
+
+  if (now - lastTcInitMs >= TC_RETRY_MS)
   {
-    lastTcMs = millis();
-    readThermocouples();
+    lastTcInitMs = now;
+    for (uint8_t i = 0; i < TC_COUNT; i++)
+      if (!tcReady[i]) tcInit(i);
+  }
+
+  if (now - lastTcMs >= TC_POLL_MS)
+  {
+    lastTcMs = now;
+    for (uint8_t i = 0; i < TC_COUNT; i++)
+      if (tcReady[i]) pollThermocouple(i);
+  }
+
+  if (now - lastTcRateMs >= 1000)
+  {
+    lastTcRateMs = now;
+    for (uint8_t i = 0; i < TC_COUNT; i++)
+    {
+      tcRate[i] = tcCount[i];
+      tcCount[i] = 0;
+    }
+  }
+}
+
+void printTcInfo()
+{
+  for (uint8_t i = 0; i < TC_COUNT; i++)
+  {
+    uint8_t cfg[2] = {0, 0};
+    bool ok = tcReady[i] && mcpRead(TC_ADDR[i], MCP_REG_SENSOR_CFG, cfg, 2);
+    Serial.print(F("TCINFO "));
+    Serial.print(i + 1);
+    Serial.print(F(" ADDR=0x"));
+    Serial.print(TC_ADDR[i], HEX);
+    Serial.print(F(" READY="));
+    Serial.print(tcReady[i] ? 1 : 0);
+    Serial.print(F(" ID=0x"));
+    Serial.print(tcId[i], HEX);
+    if (ok)
+    {
+      Serial.print(F(" SENSORCFG=0x"));
+      Serial.print(cfg[0], HEX);
+      Serial.print(F(" DEVICECFG=0x"));
+      Serial.print(cfg[1], HEX);
+    }
+    Serial.print(F(" PERSEC="));
+    Serial.print(tcRate[i]);
+    Serial.print(F(" EXPECTED="));
+    Serial.println(1000.0 / TC_CONVERSION_MS, 1);
   }
 }
 
@@ -647,6 +809,7 @@ void handleCommand(String input)
 
   if (input == "PING") return;
   if (input == "STATUS") { readFlow(); sendData(); return; }
+  if (input == "TCINFO") { printTcInfo(); return; }
 
   if (input == "COOLANT ON")   { setCoolantPump(true);    return; }
   if (input == "COOLANT OFF")  { setCoolantPump(false);   return; }
@@ -703,15 +866,10 @@ void setup()
   Serial.setTimeout(100);
 
   Wire.begin();
-  Wire.setClock(100000);
-
-  // MAX31855 chip selects idle HIGH before the SPI bus starts
-  for (uint8_t i = 0; i < TC_COUNT; i++)
-  {
-    pinMode(TC_CS_PINS[i], OUTPUT);
-    digitalWrite(TC_CS_PINS[i], HIGH);
-  }
-  SPI.begin();   // D13 SCK, D12 MISO (D11 MOSI / D10 SS driven but unused)
+  Wire.setClock(100000);   // MCP96L01 maximum SCL is 100 kHz
+#if defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(25000, true);   // recover if a device holds the bus
+#endif
 
   pinMode(COOLANT_PUMP_PIN, OUTPUT);
   pinMode(VACUUM_PUMP_PIN, OUTPUT);
@@ -748,6 +906,20 @@ void setup()
   lastHumMs = millis();
   if (!humInit())
     Serial.println(F("ERROR: CHT832X not detected, will retry."));
+
+  // Thermocouple converters are optional: missing ones report TCnF=8, retried every 2 s
+  lastTcInitMs = millis();
+  for (uint8_t i = 0; i < TC_COUNT; i++)
+  {
+    if (!tcInit(i))
+    {
+      Serial.print(F("ERROR: Chamber Temp Sensor "));
+      Serial.print(i + 1);
+      Serial.print(F(" (MCP96L01) not detected at 0x"));
+      Serial.print(TC_ADDR[i], HEX);
+      Serial.println(F(", will retry."));
+    }
+  }
 
   setValveOpening(0.0);
   setCoolantPump(false);

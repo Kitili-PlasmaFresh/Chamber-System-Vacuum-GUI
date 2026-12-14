@@ -87,6 +87,8 @@ class BoardMixin:
     def send(self, cmd, quiet=False):
         try:
             self.link.send(cmd)
+            if cmd != "PING":
+                self.run_log.event(f"> {cmd}")
             if not quiet:
                 self.append_log(f"> {cmd}")
             return True

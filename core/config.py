@@ -10,6 +10,8 @@ SIM_PORT = "SIMULATOR (no hardware)"
 # Same location as before the refactor: next to monroe_gui.py (one level above this package).
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SETTINGS_FILE = os.path.join(APP_DIR, "monroe_settings.json")
+# default folder for run data files (Data logging tab)
+DEFAULT_LOG_DIR = os.path.join(APP_DIR, "run_logs")
 
 TICK_MS = 100            # state-machine tick
 PING_MS = 1000           # heartbeat to the firmware watchdog

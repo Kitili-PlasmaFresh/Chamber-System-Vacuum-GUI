@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QMainWindow, QMessageBox
 
 from core.config import DATA_STALE_S, PING_MS, SENSOR_DEFAULTS, TICK_MS
 from core.cycle import CycleMixin
+from core.run_log import RunLogger
 from gui.board_panel import BoardMixin
 from gui.controls import ManualControlsMixin
 from gui.layout import LayoutMixin
@@ -46,8 +47,8 @@ class App(LayoutMixin, BoardMixin, SensorMixin, ManualControlsMixin, RunControlM
         self.ramp_f = 0
         self.ramp_next = 0.0
         self.ramp_done_t = None
-        self.csv_file = None
-        self.csv_writer = None
+        self.run_log = RunLogger()
+        self.log_owner = None       # "Manual" or "Automated" while a log file is open
         self.detail_kind = "idle"   # idle | running | done | error
 
         self.fields = {}   # key -> (QLineEdit, type, lo, hi, label)
@@ -63,6 +64,7 @@ class App(LayoutMixin, BoardMixin, SensorMixin, ManualControlsMixin, RunControlM
         self._timer(TICK_MS, self._tick)
         self._timer(PING_MS, self._ping)
         self._timer(500, self.chart.update)
+        self._timer(500, self._show_log_status)
 
     def _timer(self, ms, fn):
         t = QTimer(self)
@@ -87,6 +89,7 @@ class App(LayoutMixin, BoardMixin, SensorMixin, ManualControlsMixin, RunControlM
         for e in list(self.recipe_edits.values()) + [self.vent_override]:
             e.setEnabled(not self.armed)
         self.start_btn.setEnabled(connected and not self.armed)
+        self._update_log_locks()
         self.abort_btn.setEnabled(self.armed)
         self.reset_btn.setEnabled(not self.armed)
 
@@ -134,6 +137,6 @@ class App(LayoutMixin, BoardMixin, SensorMixin, ManualControlsMixin, RunControlM
             self.link.close()
         if self.sensor is not None:
             self.sensor.close()
-        self._close_csv()
+        self._close_csv("Window closed", force=True)
         self._save_settings()
         ev.accept()

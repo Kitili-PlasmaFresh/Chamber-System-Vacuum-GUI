@@ -22,6 +22,7 @@ class CycleMixin:
                               if key == state else "padding:2px;")
         if self.armed and state != "IDLE":
             self.append_log(f"[cycle {self.cycles + 1}] {STATE_LABEL[state]}")
+            self.run_log.event(f"stage {state}: {STATE_LABEL[state]}")
 
     def _elapsed(self):
         return time.time() - self.state_t0
@@ -57,7 +58,7 @@ class CycleMixin:
             if self.cycles >= g("target_cycles"):
                 self.send("COOLANT OFF")      # coolant pump runs for the whole run
                 self.armed = False
-                self._close_csv()
+                self._close_csv(f"Treatment complete: {self.cycles} cycle(s)")
                 self._update_locks()
                 self.append_log(f"=== Treatment complete: {self.cycles} cycle(s) ===")
                 self._set_detail(f"Complete: {self.cycles} cycle(s) done.", "done")

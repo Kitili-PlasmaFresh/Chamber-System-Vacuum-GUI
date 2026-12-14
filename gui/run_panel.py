@@ -32,8 +32,10 @@ class RunControlMixin:
                 return
             self.cycles = 0
         self._save_settings()
-        if self.csv_chk.isChecked():
-            self._open_csv()
+        if self.run_log.active:
+            self.run_log.event(f"Automated run started: {self.get('target_cycles')} cycle(s)")
+        elif self.csv_chk.isChecked() and not self._open_csv("Automated"):
+            return
         self.armed = True
         self.append_log(f"=== Treatment started: {self.get('target_cycles')} cycle(s) ===")
         self._update_locks()
@@ -43,7 +45,7 @@ class RunControlMixin:
         was = self.armed
         self.armed = False
         self._enter_state("IDLE")
-        self._close_csv()
+        self._close_csv(reason)
         self._update_locks()
         self.append_log(f"!!! {reason}: everything switched OFF")
         if was:

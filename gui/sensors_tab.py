@@ -2,8 +2,8 @@
 
 InputSensorsTab:       inlet flow rate and temperature from the SFM4300-50-P (I2C),
                        inlet humidity from the CHT832X (I2C).
-ChamberTempsTab:       Chamber Temp Sensors 1-3, MAX31855 thermocouple converters
-                       (SPI, CS on D3/D4/D5).
+ChamberTempsTab:       Chamber Temp Sensors 1-3, MCP96L01 thermocouple converters
+                       (I2C 0x60/0x61/0x62, K-type, new value every 80 ms).
 
 Each reading can be switched on or off; a switched-off reading is not displayed, plotted or
 written to the CSV.
@@ -32,9 +32,10 @@ CHAMBER_TEMPS = [
     ("TC3", "Chamber Temp Sensor 3", "TC3", "#2e7d32"),
 ]
 
-# MAX31855 fault bits as reported in TCnF by the firmware
-TC_FAULTS = [(1, "open circuit (thermocouple not connected?)"), (2, "shorted to GND"),
-             (4, "shorted to VCC"), (8, "no response from MAX31855")]
+# MCP96L01 fault bits as reported in TCnF by the firmware
+TC_FAULTS = [(1, "open circuit or input out of range (thermocouple not connected?)"),
+             (2, "short circuit"), (8, "no response from MCP96L01 (check I2C address and wiring)"),
+             (16, "no new conversion for 1 s")]
 
 VALUE_STYLE = "font-size: 22px; font-weight: bold;"
 
@@ -216,13 +217,14 @@ class InputSensorsTab(QWidget):
 
 
 class ChamberTempsTab(QWidget):
-    """Chamber Temp Sensors 1-3 (MAX31855): one row per sensor, all on one chart."""
+    """Chamber Temp Sensors 1-3 (MCP96L01): one row per sensor, all on one chart."""
 
     def __init__(self):
         super().__init__()
         lay = QVBoxLayout(self)
-        lay.addWidget(_note("MAX31855 thermocouple converters on the Arduino SPI bus "
-                            "(MISO D12, SCK D13, CS D3 / D4 / D5). Untick a sensor to stop "
+        lay.addWidget(_note("MCP96L01 thermocouple converters on the Arduino I2C bus "
+                            "(0x60 / 0x61 / 0x62), K-type, a new reading every 80 ms "
+                            "(16-bit ADC), 0.0625 °C steps, ±4 °C max accuracy. Untick a sensor to stop "
                             "monitoring it: it is no longer shown, plotted or recorded to CSV."))
 
         grid = QGridLayout()

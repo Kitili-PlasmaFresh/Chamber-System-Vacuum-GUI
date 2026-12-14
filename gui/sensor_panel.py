@@ -125,10 +125,8 @@ class SensorMixin:
             self.history.pop(0)
         self.p_lbl.setText(f"{bar:.3f} bar")
         self.pv_lbl.setText(f"sensor sent {raw!r} {self.s_unit.currentText()}")
-        if self.csv_writer:
-            d = self.data
-            self.csv_writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), f"{now:.2f}", self.cycles + 1,
-                                      self.state, f"{bar:.5f}", raw, int(d.get("PUMP", 0)),
-                                      int(d.get("COOLANT", 0)), d.get("VALVE"), int(d.get("BRIDGE", 0)),
-                                      d.get("AFREQ")] + self.sensors_tab.csv_values(d)
-                                      + self.chamber_tab.csv_values(d))
+        if self.run_log.active:
+            self.run_log.row(now, self.cycles + 1 if self.armed else "",
+                             self.state if self.armed else "MANUAL", bar, raw, self.data,
+                             self.sensors_tab.csv_values(self.data),
+                             self.chamber_tab.csv_values(self.data))

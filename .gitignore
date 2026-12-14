@@ -9,3 +9,6 @@ __pycache__/
 
 # Local app settings (written on every exit)
 monroe_settings.json
+
+# Run data files written by the Data logging tab
+run_logs/

@@ -14,7 +14,7 @@ The controller provides:
 - Configurable pressure thresholds, delays, treatment duration, frequency, and valve opening.
 - Automatic treatment-cycle counting and repetition.
 - Fault monitoring, manual abort, and software shutdown functions.
-- Optional CSV data logging and event/error reporting.
+- CSV data logging in the test-plan format, for automated runs and manual operation, with event reporting.
 - Simulation of the treatment sequence without connected hardware.
 
 ## 2. Treatment Process Flowchart
@@ -117,18 +117,18 @@ The Arduino provides the hardware interface. It applies commands from the GUI an
 | Proportional Valve | GP8302 DAC | Sets valve opening percentage |
 | Flow Meter | Sensirion SFM4300-50-P, I2C `0x2A` (SDA/SCL) | Reports gas flow (slm) and gas temperature |
 | Humidity Sensor | Sensylink CHT832X, I2C `0x44` (SDA/SCL) | Reports relative humidity (%RH) and temperature |
-| Chamber Temp Sensors 1–3 | 3 × MAX31855 thermocouple converters, SPI: MISO D12, SCK D13, CS D3 / D4 / D5 | Report chamber temperatures (°C) |
+| Chamber Temp Sensors 1–3 | 3 × Microchip MCP96L01 thermocouple converters, I2C `0x60` / `0x61` / `0x62` (SDA/SCL) | Report chamber temperatures (°C) |
 | Pressure Transmitter | PC USB serial | Supplies chamber pressure directly to the GUI |
 
 ### 5.2 I2C Bus
 
-The GP8302 DAC (`0x58`), the Sensirion SFM4300-50-P flow meter (`0x2A`) and the Sensylink CHT832X humidity sensor (`0x44`) share the Arduino Uno R3 I2C bus at 100 kHz. Each sensor connects to the same four lines:
+The GP8302 DAC (`0x58`), the Sensirion SFM4300-50-P flow meter (`0x2A`), the Sensylink CHT832X humidity sensor (`0x44`) and the three MCP96L01 thermocouple converters (`0x60`–`0x62`) share the Arduino Uno R3 I2C bus at 100 kHz. Each sensor connects to the same four lines:
 
 | Sensor pin | Arduino Uno R3 |
 |---|---|
 | SDA | SDA (header pin beside AREF; same line as A4) |
 | SCL | SCL (header pin beside AREF; same line as A5) |
-| VDD / Vcc | SFM4300: supply per its datasheet · CHT832X: 5 V or 3.3 V (1.8–5.5 V rated) |
+| VDD / Vcc | SFM4300: supply per its datasheet · CHT832X: 5 V or 3.3 V (1.8–5.5 V rated) · MCP96L01: 2.7–5.5 V |
 | GND | GND |
 
 **Check before wiring:** confirm the SFM4300's supply voltage and I/O logic level in its datasheet. The Uno drives I2C at 5 V; if the sensor is a 3.3 V device, use a bidirectional I2C level shifter and pull-ups to the sensor's supply rather than connecting directly.
@@ -137,20 +137,37 @@ The firmware selects the **Air** calibration (`FLOW_CMD_START = 0x3608`); change
 
 **CHT832X humidity sensor.** The CHT832X runs from 1.8 to 5.5 V, so it can be powered from the Uno's 5 V pin and connected directly to SDA/SCL. Fit a 0.1 µF capacitor close to Vcc/GND. The bus needs 4.7 kΩ pull-ups on SDA and SCL; add them if no other board on the bus already provides them. The 7-bit address depends on the part's ordering code: A = `0x44`, B = `0x45`, C = `0x46`, D = `0x47` (the datasheet lists these as 8-bit write addresses `0x88`–`0x8E`). Set `HUM_ADDR` in the firmware to match. At start-up the firmware checks the sensor's manufacturer ID (`0x5959`). It then triggers one non-blocking measurement per second, the maximum rate the datasheet recommends to avoid self-heating. Like the flow meter, the sensor is optional: if absent, the DATA line reports `HUMOK=0` and detection is retried every 2 s. When present, each DATA line includes `HUMOK=1 HUM=<%RH> HTEMP=<°C>`.
 
-### 5.3 SPI Bus: Chamber Temperature
+### 5.3 I2C Bus: Chamber Temperature
 
-Chamber Temp Sensors 1–3 are MAX31855 K-type thermocouple-to-digital converters on the Uno's hardware SPI pins. The MAX31855 is read-only, so only MISO, SCK and a chip select per sensor are needed:
+Chamber Temp Sensors 1–3 are Microchip **MCP96L01** thermocouple EMF-to-temperature converters. They share the I2C bus with the DAC, flow meter and humidity sensor. Each has integrated cold-junction compensation and open- and short-circuit detection, with ±4 °C maximum accuracy.
 
-| MAX31855 pin | Arduino Uno R3 |
+| Sensor | 7-bit address | ADDR pin |
+|---|---|---|
+| Chamber Temp Sensor 1 | `0x60` | GND |
+| Chamber Temp Sensor 2 | `0x61` | Resistor divider, per datasheet |
+| Chamber Temp Sensor 3 | `0x62` | Resistor divider (10 kΩ to VDD, 2.2 kΩ to GND) |
+
+The address is set by the ADDR pin over the range `0x60`–`0x67`. If your boards are strapped differently, change `TC_ADDR` in the firmware. Each converter needs its own address.
+
+**Sampling rate.** At start-up the firmware sets each converter to:
+- K-type thermocouple, digital filter off (`TC_FILTER`)
+- **16-bit ADC**, so the hot-junction temperature is converted every **80 ms** (about 12.5 readings per second)
+- 0.0625 °C cold-junction resolution and continuous conversion
+
+It reads the configuration back to check it. It then polls each converter's STATUS register every 40 ms and reads the temperature only when the converter flags a new conversion, clearing the flag afterwards. Each value sent is therefore a fresh conversion.
+
+This rate is faster than the 200 ms DATA stream and CSV log, so every logged row carries a new reading. The power-on default of 18-bit (320 ms) would be slower than the log and repeat values. With a K-type thermocouple, 16-bit gives about 0.2 °C resolution, well inside the ±4 °C accuracy. The temperature register itself is in 0.0625 °C steps.
+
+Send `TCINFO` from the Log tab's raw command box to check each converter. It prints the address, device ID (0x41 for the MCP9601/MCP96L01 family), the configuration registers, and the measured conversions per second against the expected 12.5.
+
+**Bus notes:** the MCP96L01's maximum SCL is 100 kHz, which is the bus speed the firmware uses. The converter stretches SCL for at least 60 µs on reads, and the Uno's hardware I2C waits for this. Each DATA line includes `TCnOK=1 TCn=<°C>` for a good reading. For a fault it sends `TCnOK=0 TCnF=<bits>`:
+
+| Bit | Meaning |
 |---|---|
-| SO (MISO) | D12, shared by all three |
-| SCK | D13, shared by all three |
-| CS | D3 = Sensor 1, D4 = Sensor 2, D5 = Sensor 3 |
-| VIN / GND | Supply per the breakout board |
-
-**Check before wiring:** the MAX31855 chip itself is a 3.0–3.6 V part. A breakout board with its own regulator and level shifting on SCK and CS (e.g. the Adafruit MAX31855 breakout) can be used directly at 5 V. A bare chip or a 3.3 V-only module needs level shifting on SCK and the CS lines. D10 and D11 are driven by the SPI peripheral but not used, so keep them free.
-
-The firmware reads all three sensors every 250 ms at 4 MHz (SPI mode 0). Each DATA line includes `TCnOK=1 TCn=<°C>` for a good reading. For a fault it sends `TCnOK=0 TCnF=<bits>`, where the bits are 1 = open circuit, 2 = short to GND, 4 = short to VCC, and 8 = no response (MISO stuck high or low, e.g. the board is missing or unpowered). The thermocouple reading has 0.25 °C resolution.
+| 1 | Open circuit or input out of range |
+| 2 | Short circuit |
+| 8 | No response: not found at its address, wrong device ID, or configuration failed. Retried every 2 s |
+| 16 | No new conversion for 1 s |
 
 ### 5.4 Gate Drive Control
 
@@ -209,16 +226,55 @@ Each card has a checkbox in its title that switches that reading on or off. A re
 
 ### 7.5 Chamber Temperature Sensors Tab
 
-The **Chamber Temperature Sensors** tab shows Chamber Temp Sensors 1–3, the three MAX31855 thermocouple converters on the SPI bus. Each sensor has its own row with a checkbox and a live value, and all three are plotted as coloured traces on one chart covering the last 180 s. A faulted sensor shows **fault** with the reason: open circuit, short to GND, short to VCC, or no response from the MAX31855.
+The **Chamber Temperature Sensors** tab shows Chamber Temp Sensors 1–3, the three MCP96L01 thermocouple converters on the I2C bus. Each sensor has its own row with a checkbox and a live value, and all three are plotted as coloured traces on one chart covering the last 180 s. A faulted sensor shows **fault** with the reason: open circuit or input out of range, short circuit, no response from the MCP96L01, or no new conversion for 1 s.
 
 ### 7.6 Switching Readings On and Off, and CSV Logging
 
 On both tabs, unticking a reading switches it off. It then shows **Off**, its chart history is cleared, and its CSV column is left blank. The on/off choices are saved between sessions. A reading shows **—** when the connected firmware doesn't report it at all.
 
-When CSV recording is on, each row also logs:
-- `inlet_flow_slm` and `inlet_temp_c` (SFM4300)
-- `inlet_humidity_pct` and `humidity_sensor_temp_c` (the CHT832X's own temperature, recorded with humidity)
-- `chamber_temp_1_c`, `chamber_temp_2_c` and `chamber_temp_3_c`. A chamber column is blank while that sensor is faulted.
+### 7.7 Data Logging (test-plan format)
+
+Run data is saved as CSV in the format agreed in the Munroe Chamber Integration Report. The **Data logging** tab sets the details written into each file:
+
+| Field | Use |
+|---|---|
+| Test ID | T01–T04 or Other; starts the run ID and file name |
+| Condition set | Named condition set for this run (added to the file name) |
+| Operator | Written to the header |
+| Folder | Where files are saved (default `run_logs/` beside `monroe_gui.py`) |
+
+There are two ways to record:
+
+- **Automated runs:** tick **Record data to CSV during runs**. The file opens at Start Treatment and closes when the run completes or is aborted.
+- **Manual operation:** press **Start logging** (Data logging tab or Manual tab) and **Stop logging** when done. This records T02 checks, valve sweeps and other Manual-tab work. A manual log stays open across any automated run started inside it. Rows are written on each pressure reading, so the pressure sensor must be connected.
+
+**Add note** writes an operator observation into the event column.
+
+Each file is named `<TestID>-<YYYYMMDD-HHMMSS>[_<condition set>].csv` and has three parts:
+
+1. **Header** (`#` lines): run ID, test ID, condition set, operator, mode (Automated/Manual), start time, software revision (git commit), chamber load, channels not measured, the full recipe and sensor settings, and a channel map giving each column's test-plan ID, instrument and unit.
+2. **Data**: one row per pressure reading (about every 200 ms):
+
+| Column | Plan ID | Unit |
+|---|---|---|
+| `elapsed_s`, `time_iso`, `epoch_s`, `run_id`, `cycle`, `state` | — | s / ISO 8601 / s |
+| `P1_pressure_bar`, `P1_sensor_reply` | P1 | bar / raw text |
+| `VP_vacuum_pump`, `C1_coolant_pump`, `S1_half_bridge` | VP, C1, S1 | 0/1 |
+| `V1_valve_cmd_pct` | V1 | % (command only) |
+| `S1_gate_hz` | S1 | Hz (timer setting) |
+| `F1_inlet_flow_slm` | F1 | slm |
+| `TIN_inlet_temp_C` | TIN | °C |
+| `HIN_inlet_rh_pct`, `HIN_sensor_temp_C` | HIN | %RH / °C |
+| `T1_chamber_temp_C` … `T3_chamber_temp_C` | T1–T3 | °C |
+| `event` | — | commands sent, stage changes, aborts and notes since the previous row |
+
+`state` is `MANUAL` for rows logged outside an automated run. Cells are blank for readings that are switched off, faulted or not reported.
+
+3. **Footer** (`#` lines): end time, end reason and number of data rows.
+
+Read a file with `pandas.read_csv(path, comment="#")`, or open it in Excel. The format is defined in `core/run_log.py`.
+
+### 7.8 Simulator Behaviour
 
 In simulator mode:
 - Inlet flow rises while the chamber vents.
